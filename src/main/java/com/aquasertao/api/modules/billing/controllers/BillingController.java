@@ -57,6 +57,7 @@ public class BillingController {
 
     @GetMapping("/farm/{farmId}/plan")
     public ResponseEntity<PlanDetailsDTO> getFarmActivePlan(@PathVariable UUID farmId) {
+        stripeService.syncPendingCheckoutForFarm(farmId);
         return ResponseEntity.ok(billingService.getFarmActivePlan(farmId));
     }
 
