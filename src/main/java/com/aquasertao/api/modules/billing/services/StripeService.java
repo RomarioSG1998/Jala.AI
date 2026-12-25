@@ -82,34 +82,43 @@ public class StripeService {
                 ? request.getCancelUrl()
                 : "http://localhost:8082/#/payment-cancel";
 
+        boolean isOneTimePayment = "PAYMENT".equalsIgnoreCase(request.getCheckoutMode());
+        String resolvedMode = isOneTimePayment ? "PAYMENT" : "SUBSCRIPTION";
+
+        SessionCreateParams.LineItem.PriceData.Builder priceDataBuilder =
+                SessionCreateParams.LineItem.PriceData.builder()
+                        .setCurrency("brl")
+                        .setUnitAmount(unitAmountCents)
+                        .setProductData(
+                                SessionCreateParams.LineItem.PriceData.ProductData.builder()
+                                        .setName("AquaGestor - " + plan.getName() + (isOneTimePayment ? " (30 dias)" : ""))
+                                        .setDescription(isOneTimePayment
+                                                ? "Acesso de 30 dias ao plano " + plan.getName() + " (até " + plan.getMaxTanks() + " tanques)"
+                                                : "Assinatura mensal do plano " + plan.getName() + " (até " + plan.getMaxTanks() + " tanques)")
+                                        .build()
+                        );
+
+        if (!isOneTimePayment) {
+            priceDataBuilder.setRecurring(
+                    SessionCreateParams.LineItem.PriceData.Recurring.builder()
+                            .setInterval(SessionCreateParams.LineItem.PriceData.Recurring.Interval.MONTH)
+                            .build()
+            );
+        }
+
         SessionCreateParams params = SessionCreateParams.builder()
-                .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
+                .setMode(isOneTimePayment ? SessionCreateParams.Mode.PAYMENT : SessionCreateParams.Mode.SUBSCRIPTION)
                 .setSuccessUrl(successUrl)
                 .setCancelUrl(cancelUrl)
                 .addLineItem(
                         SessionCreateParams.LineItem.builder()
                                 .setQuantity(1L)
-                                .setPriceData(
-                                        SessionCreateParams.LineItem.PriceData.builder()
-                                                .setCurrency("brl")
-                                                .setUnitAmount(unitAmountCents)
-                                                .setProductData(
-                                                        SessionCreateParams.LineItem.PriceData.ProductData.builder()
-                                                                .setName("AquaGestor - " + plan.getName())
-                                                                .setDescription("Assinatura mensal do plano " + plan.getName() + " (até " + plan.getMaxTanks() + " tanques)")
-                                                                .build()
-                                                )
-                                                .setRecurring(
-                                                        SessionCreateParams.LineItem.PriceData.Recurring.builder()
-                                                                .setInterval(SessionCreateParams.LineItem.PriceData.Recurring.Interval.MONTH)
-                                                                .build()
-                                                )
-                                                .build()
-                                )
+                                .setPriceData(priceDataBuilder.build())
                                 .build()
                 )
                 .putMetadata("farmId", request.getFarmId().toString())
                 .putMetadata("planId", request.getPlanId().toString())
+                .putMetadata("checkoutMode", resolvedMode)
                 .build();
 
         Session session = Session.create(params, options);
@@ -154,6 +163,7 @@ public class StripeService {
 
         switch (event.getType()) {
             case "checkout.session.completed":
+            case "checkout.session.async_payment_succeeded":
                 handleCheckoutSessionCompleted(event);
                 break;
             case "customer.subscription.deleted":
@@ -186,8 +196,18 @@ public class StripeService {
         String sessionId = session.getId();
         String customerId = session.getCustomer();
         String subscriptionId = session.getSubscription();
+        String paymentStatus = session.getPaymentStatus();
 
-        log.info("Processando checkout.session.completed para sessionId: {}", sessionId);
+        log.info("Processando {} para sessionId: {} (paymentStatus: {})", event.getType(), sessionId, paymentStatus);
+
+        if ("unpaid".equalsIgnoreCase(paymentStatus)) {
+            log.info("Sessão {} aguardando confirmação de pagamento assíncrono (ex: Boleto).", sessionId);
+            return;
+        }
+
+        String effectiveSubId = (subscriptionId != null && !subscriptionId.isBlank())
+                ? subscriptionId
+                : "one_time:" + (session.getPaymentIntent() != null ? session.getPaymentIntent() : sessionId);
 
         Subscription subscription = subscriptionRepository.findByStripeCheckoutSessionId(sessionId)
                 .orElseGet(() -> {
@@ -202,7 +222,7 @@ public class StripeService {
         if (subscription != null) {
             subscription.setStatus("ACTIVE");
             subscription.setStripeCustomerId(customerId);
-            subscription.setStripeSubscriptionId(subscriptionId);
+            subscription.setStripeSubscriptionId(effectiveSubId);
             subscription.setStartDate(LocalDate.now());
             subscription.setEndDate(LocalDate.now().plusMonths(1));
             subscriptionRepository.save(subscription);
@@ -235,9 +255,62 @@ public class StripeService {
         }
     }
 
-    @Transactional(readOnly = true)
+    @Transactional
+    public void syncPendingCheckoutForFarm(UUID farmId) {
+        RequestOptions options = getRequestOptions();
+        subscriptionRepository.findByFarmIdAndStatus(farmId, "PENDING_PAYMENT")
+                .ifPresent(pendingSub -> syncPendingSessionIfPaid(pendingSub, options));
+    }
+
+    private void syncPendingSessionIfPaid(Subscription sub, RequestOptions options) {
+        if (sub == null
+                || !"PENDING_PAYMENT".equalsIgnoreCase(sub.getStatus())
+                || sub.getStripeCheckoutSessionId() == null
+                || sub.getStripeCheckoutSessionId().isBlank()) {
+            return;
+        }
+        try {
+            Session stripeSession = Session.retrieve(sub.getStripeCheckoutSessionId(), options);
+            if (stripeSession != null && "paid".equalsIgnoreCase(stripeSession.getPaymentStatus())) {
+                String subscriptionId = stripeSession.getSubscription();
+                String effectiveSubId = (subscriptionId != null && !subscriptionId.isBlank())
+                        ? subscriptionId
+                        : "one_time:" + (stripeSession.getPaymentIntent() != null
+                                ? stripeSession.getPaymentIntent()
+                                : stripeSession.getId());
+
+                sub.setStatus("ACTIVE");
+                sub.setStripeCustomerId(stripeSession.getCustomer());
+                sub.setStripeSubscriptionId(effectiveSubId);
+                sub.setStartDate(LocalDate.now());
+                sub.setEndDate(LocalDate.now().plusMonths(1));
+                subscriptionRepository.save(sub);
+
+                SaaSPlan plan = saasPlanRepository.findById(sub.getPlanId()).orElse(null);
+                Invoice invoice = Invoice.builder()
+                        .subscriptionId(sub.getId())
+                        .amount(plan != null ? plan.getPriceMonthly() : BigDecimal.ZERO)
+                        .dueDate(LocalDate.now())
+                        .status("PAID")
+                        .build();
+                invoiceRepository.save(invoice);
+
+                log.info("Assinatura sincronizada e ativada via Stripe Session {} para farmId: {}",
+                        stripeSession.getId(), sub.getFarmId());
+            }
+        } catch (Exception e) {
+            log.warn("Falha ao sincronizar sessão pendente {} com Stripe: {}",
+                    sub.getStripeCheckoutSessionId(), e.getMessage());
+        }
+    }
+
+    @Transactional
     public SubscriptionDetailsDTO getSubscriptionDetails(UUID farmId) {
         RequestOptions options = getRequestOptions();
+
+        // Sync any pending Stripe Checkout session that was already paid (e.g. when webhooks cannot reach localhost)
+        subscriptionRepository.findByFarmIdAndStatus(farmId, "PENDING_PAYMENT")
+                .ifPresent(pendingSub -> syncPendingSessionIfPaid(pendingSub, options));
 
         SaaSPlan freePlan = saasPlanRepository.findByName("Free")
                 .orElseGet(() -> saasPlanRepository.findAll().stream().findFirst().orElse(null));
@@ -277,6 +350,17 @@ public class StripeService {
                 .stripeCustomerId(sub.getStripeCustomerId())
                 .stripeSubscriptionId(sub.getStripeSubscriptionId())
                 .cancelAtPeriodEnd("CANCELLED".equalsIgnoreCase(sub.getStatus()));
+
+        // One-time 30-day payment (Pix / Boleto / Card) does not have a Stripe Subscription object
+        if (sub.getStripeSubscriptionId().startsWith("one_time:")) {
+            if (sub.getEndDate() != null && sub.getEndDate().isBefore(LocalDate.now())) {
+                return freeDto;
+            }
+            return builder
+                    .paymentMethodType("Pix / Boleto / Cartão (Avulso 30 dias)")
+                    .cancelAtPeriodEnd(true)
+                    .build();
+        }
 
         // Query Stripe API in real-time
         try {
@@ -342,7 +426,9 @@ public class StripeService {
                 .orElseGet(() -> subscriptionRepository.findFirstByFarmIdOrderByStartDateDesc(farmId)
                         .orElseThrow(() -> new IllegalArgumentException("Nenhuma assinatura ativa encontrada para cancelamento.")));
 
-        if (sub.getStripeSubscriptionId() != null && !sub.getStripeSubscriptionId().isBlank()) {
+        if (sub.getStripeSubscriptionId() != null
+                && !sub.getStripeSubscriptionId().isBlank()
+                && !sub.getStripeSubscriptionId().startsWith("one_time:")) {
             try {
                 com.stripe.model.Subscription stripeSub = com.stripe.model.Subscription.retrieve(
                         sub.getStripeSubscriptionId(),

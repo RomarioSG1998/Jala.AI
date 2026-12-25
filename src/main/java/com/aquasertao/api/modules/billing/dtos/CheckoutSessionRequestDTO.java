@@ -16,4 +16,5 @@ public class CheckoutSessionRequestDTO {
     private UUID planId;
     private String successUrl;
     private String cancelUrl;
+    private String checkoutMode; // "SUBSCRIPTION" (default) or "PAYMENT" (one-time 30 days: Pix, Boleto, Card)
 }
