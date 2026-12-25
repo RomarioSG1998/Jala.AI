@@ -123,14 +123,14 @@ public class StripeService {
 
         Session session = Session.create(params, options);
 
-        // Upsert subscription record in PENDING_PAYMENT status
-        Subscription sub = subscriptionRepository.findByFarmIdAndStatus(request.getFarmId(), "ACTIVE")
-                .orElseGet(() -> subscriptionRepository.findByFarmIdAndStatus(request.getFarmId(), "PENDING_PAYMENT")
-                        .orElse(Subscription.builder()
-                                .farmId(request.getFarmId())
-                                .startDate(LocalDate.now())
-                                .endDate(LocalDate.now().plusMonths(1))
-                                .build()));
+        // Upsert ONLY a PENDING_PAYMENT row — never overwrite an existing ACTIVE subscription
+        // so that abandoning a new checkout never downgrades/breaks an active plan.
+        Subscription sub = subscriptionRepository.findByFarmIdAndStatus(request.getFarmId(), "PENDING_PAYMENT")
+                .orElse(Subscription.builder()
+                        .farmId(request.getFarmId())
+                        .startDate(LocalDate.now())
+                        .endDate(LocalDate.now().plusMonths(1))
+                        .build());
 
         sub.setPlanId(request.getPlanId());
         sub.setStatus("PENDING_PAYMENT");
@@ -220,6 +220,15 @@ public class StripeService {
                 });
 
         if (subscription != null) {
+            // Mark any previous ACTIVE subscription for this farm as REPLACED before activating the new one
+            subscriptionRepository.findByFarmIdAndStatus(subscription.getFarmId(), "ACTIVE")
+                    .ifPresent(existingActive -> {
+                        if (!existingActive.getId().equals(subscription.getId())) {
+                            existingActive.setStatus("REPLACED");
+                            subscriptionRepository.save(existingActive);
+                        }
+                    });
+
             subscription.setStatus("ACTIVE");
             subscription.setStripeCustomerId(customerId);
             subscription.setStripeSubscriptionId(effectiveSubId);
@@ -279,6 +288,15 @@ public class StripeService {
                                 ? stripeSession.getPaymentIntent()
                                 : stripeSession.getId());
 
+                // Replace any older ACTIVE subscription for this farm
+                subscriptionRepository.findByFarmIdAndStatus(sub.getFarmId(), "ACTIVE")
+                        .ifPresent(existingActive -> {
+                            if (!existingActive.getId().equals(sub.getId())) {
+                                existingActive.setStatus("REPLACED");
+                                subscriptionRepository.save(existingActive);
+                            }
+                        });
+
                 sub.setStatus("ACTIVE");
                 sub.setStripeCustomerId(stripeSession.getCustomer());
                 sub.setStripeSubscriptionId(effectiveSubId);
@@ -297,6 +315,15 @@ public class StripeService {
 
                 log.info("Assinatura sincronizada e ativada via Stripe Session {} para farmId: {}",
                         stripeSession.getId(), sub.getFarmId());
+            } else if (sub.getStripeSubscriptionId() != null
+                    && !sub.getStripeSubscriptionId().isBlank()
+                    && (sub.getEndDate() == null || !sub.getEndDate().isBefore(LocalDate.now()))) {
+                // Self-heal: this row already had a valid paid Stripe subscription that was
+                // previously clobbered to PENDING_PAYMENT by an abandoned checkout attempt.
+                sub.setStatus("ACTIVE");
+                subscriptionRepository.save(sub);
+                log.info("Assinatura {} restaurada para ACTIVE (checkout secundário não pago ignorado).",
+                        sub.getId());
             }
         } catch (Exception e) {
             log.warn("Falha ao sincronizar sessão pendente {} com Stripe: {}",
